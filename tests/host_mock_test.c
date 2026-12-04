@@ -2480,6 +2480,11 @@ static int host_key_cb(void *ctx, const S5KeyEvent *ev) {
     return hc->ret_code;
 }
 
+static void host_key_learn_cb(void *ctx, const S5KeyCaptureInfo *cap) {
+    assert(cap != NULL);
+    *(S5KeyCaptureInfo *)ctx = *cap;
+}
+
 static void test_key_service(void) {
     s5_key_init();
 
@@ -2658,6 +2663,18 @@ static void test_key_service(void) {
     /* Re-dispatch while still held does not re-fire LONG_PRESS */
     assert(s5_key_dispatch_pkt(pkt) == 0 && ctx_lp.hits == 1u);
     assert(s5_key_unregister(h_lp) == S5_OK);
+
+    /* AF MODE and Fn3 share a physical bit. The same button cannot be its own modifier. */
+    S5KeyCaptureInfo cap;
+    pkt[1] = d_af->mask;
+    assert(s5_key_dispatch_pkt(pkt) == 0);
+    assert(s5_key_get_last_capture(&cap) == S5_OK);
+    assert(cap.key_id == S5_KEY_ID_AF_MODE && cap.hold_key_id == 0u);
+
+    pkt[4] = d_lfn->mask; /* A real held Lens Fn modifier on bank B1 is still learned. */
+    assert(s5_key_learn_start(host_key_learn_cb, &cap) == S5_OK);
+    assert(s5_key_learn_try_capture(pkt) == 1 && s5_key_learn_is_active() == 0);
+    assert(cap.key_id == S5_KEY_ID_AF_MODE && cap.hold_key_id == S5_KEY_ID_LENS_FN);
 
     s5_key_shutdown();
     assert(s5_key_has_active_hooks() == 0);
