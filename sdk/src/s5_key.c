@@ -539,10 +539,11 @@ static const S5KeyDesc *key_resolve_primary(const uint32_t *pkt, uint32_t ev_mas
     return 0;
 }
 
-static uint32_t key_first_held_modifier(const uint32_t *pkt, uint32_t exclude_id) {
+static uint32_t key_first_held_modifier(const uint32_t *pkt, const S5KeyDesc *primary) {
     for (uint32_t k = 0u; k < K_DESC_COUNT; ++k) {
         const S5KeyDesc *d = &k_descs[k];
-        if (d->id == exclude_id || d->bank == S5_KEY_BANK_TOUCH)
+        if (d->bank == S5_KEY_BANK_TOUCH ||
+            (d->bank == primary->bank && (d->mask & primary->mask) != 0u))
             continue;
         if (key_is_desc_held(d, pkt))
             return d->id;
@@ -551,12 +552,12 @@ static uint32_t key_first_held_modifier(const uint32_t *pkt, uint32_t exclude_id
 }
 
 static void key_record_capture(const S5KeyDesc *d, const uint32_t *pkt,
-                               const S5ScreenState *scr, uint32_t hold_id) {
+                               const S5ScreenState *scr) {
     if (!d || !scr) return;
     s_last_cap.key_id      = d->id;
     s_last_cap.ui_key      = d->ui_key;
     s_last_cap.mask        = d->mask;
-    s_last_cap.hold_key_id = (hold_id != 0u) ? hold_id : key_first_held_modifier(pkt, d->id);
+    s_last_cap.hold_key_id = key_first_held_modifier(pkt, d);
     s_last_cap.screen_id   = scr->screen_id;
     s_last_cap.bank        = d->bank;
     s_last_cap.disp_mode   = scr->disp_mode;
@@ -606,7 +607,7 @@ int s5_key_dispatch_pkt(uint32_t *pkt) {
                                                      0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu,
                                                      1, 0);
         if (cap_d)
-            key_record_capture(cap_d, pkt, &scr, 0u);
+            key_record_capture(cap_d, pkt, &scr);
     }
 
     int any_lp_tracking = 0;
@@ -1027,8 +1028,7 @@ int s5_key_learn_try_capture(uint32_t *pkt) {
 
     S5ScreenState scr;
     (void)s5_key_get_screen_state(&scr);
-    uint32_t hold_id = key_first_held_modifier(pkt, d->id);
-    key_record_capture(d, pkt, &scr, hold_id);
+    key_record_capture(d, pkt, &scr);
 
     S5KeyCaptureInfo cap = s_last_cap;
     s5_key_learn_cb_fn cb = s_learn_cb;
