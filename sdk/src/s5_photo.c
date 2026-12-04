@@ -302,7 +302,8 @@ static void photo_dispatch_cdu(uint8_t site, void *param) {
     if (!s_cdu_raw.is_nv16 && !any_nv12)
         return;
 
-    s5_cdu_plan_pass(&s_cdu_tracker, &s_cdu_fr, s_cfg_gen, any_dec16,
+    uint32_t cfg_gen = s_cfg_gen;
+    s5_cdu_plan_pass(&s_cdu_tracker, &s_cdu_fr, cfg_gen, any_dec16,
                      core_cdu_fp_cb, &s_cdu_fr, &s_cdu_plan);
     if (s_cdu_plan.action == S5_CDU_ACT_SKIP_DUP ||
         s_cdu_plan.action == S5_CDU_ACT_SKIP_EST ||
@@ -330,13 +331,10 @@ static void photo_dispatch_cdu(uint8_t site, void *param) {
     s_pass.y_cached    = (uint8_t)(s_cdu_fr.y_cached ? 1u : 0u);
     s_pass.c_cached    = (uint8_t)(s_cdu_fr.c_cached ? 1u : 0u);
     s_pass.photo_style = s5_photo_style_read();
-    s_pass.action      = (uint8_t)s_cdu_plan.action;
-    s_pass.skip_step   = (uint8_t)s_cdu_plan.skip_step;
-    s_pass.slice_count = (uint8_t)s_cdu_plan.slice_count;
-    for (uint32_t i = 0u; i < s_cdu_plan.slice_count && i < S5_PHOTO_MAX_SLICES; ++i)
-        s_pass.slices[i] = s_cdu_plan.slices[i];
-
-    int any_modified = 0;
+    uint8_t est_effects = 0u;
+    if (s_cdu_plan.action == S5_CDU_ACT_BAKE_REMAINDER)
+        est_effects = s_cdu_tracker.slots[s_cdu_plan.matched_slot].effect_mask;
+    uint8_t modified_effects = 0u;
     int any_partial  = 0;
 
     for (uint32_t i = 0u; i < S5_PHOTO_MAX_EFFECTS; ++i) {
@@ -345,12 +343,32 @@ static void photo_dispatch_cdu(uint8_t site, void *param) {
             continue;
         uint32_t mw = sl->spec.min_w ? (uint32_t)sl->spec.min_w : 1024u;
         uint32_t mh = sl->spec.min_h ? (uint32_t)sl->spec.min_h : 512u;
-        if (s_cdu_fr.raw.w < mw || s_cdu_fr.raw.h < mh)
+        if (s_cdu_fr.raw.w < mw)
             continue;
         if (!s_cdu_fr.raw.is_nv16 && (sl->spec.flags & S5_PHOTO_FLAG_NV12) == 0u)
             continue;
-        if (s_cdu_fr.raw.decimated && (sl->spec.flags & S5_PHOTO_FLAG_DECIMATED_NV16) == 0u)
+        int read_only = (sl->spec.flags & S5_PHOTO_FLAG_NO_DAG_SERIAL) != 0u;
+        if (s_cdu_fr.raw.h < mh ||
+            (s_cdu_fr.raw.decimated && (sl->spec.flags & S5_PHOTO_FLAG_DECIMATED_NV16) == 0u)) {
+            /* Defer later effects too, so every row sees effects in the same order. */
+            if (s_cdu_fr.raw.decimated && !read_only)
+                break;
             continue;
+        }
+
+        uint8_t effect_bit = (uint8_t)(1u << i);
+        if (s_cdu_plan.action == S5_CDU_ACT_BAKE_REMAINDER && (est_effects & effect_bit) == 0u) {
+            s_pass.action      = S5_PHOTO_ACT_BAKE_FULL;
+            s_pass.skip_step   = 0u;
+            s_pass.slice_count = 1u;
+            s5_cdu_fill_slice(&s_cdu_fr, 1u, &s_pass.slices[0]);
+        } else {
+            s_pass.action      = (uint8_t)s_cdu_plan.action;
+            s_pass.skip_step   = (uint8_t)s_cdu_plan.skip_step;
+            s_pass.slice_count = (uint8_t)s_cdu_plan.slice_count;
+            for (uint32_t j = 0u; j < s_cdu_plan.slice_count; ++j)
+                s_pass.slices[j] = s_cdu_plan.slices[j];
+        }
 
         s_pass.modified        = 0u;
         s_pass.touched_partial = 0u;
@@ -358,17 +376,20 @@ static void photo_dispatch_cdu(uint8_t site, void *param) {
         s_pass._slot           = (int32_t)i;
         sl->spec.process(sl->spec.ctx, &s_pass);
         if (s_pass.modified) {
-            any_modified = 1;
+            modified_effects |= effect_bit;
             if (s_pass.touched_partial)
                 any_partial = 1;
+        } else if (s_cdu_fr.raw.decimated && !read_only) {
+            break;
         }
     }
     s_pass._slot = -1;
 
-    if (any_modified) {
+    if (modified_effects != 0u) {
         s5_dsb_sy();
         uint32_t post_fp = core_cdu_fp_cb(&s_cdu_fr, any_partial ? 1 : 0);
-        s5_cdu_commit_pass(&s_cdu_tracker, &s_cdu_fr, &s_cdu_plan, s_cfg_gen, post_fp);
+        s_cdu_plan.effect_mask = modified_effects;
+        s5_cdu_commit_pass(&s_cdu_tracker, &s_cdu_fr, &s_cdu_plan, cfg_gen, post_fp);
     }
 }
 

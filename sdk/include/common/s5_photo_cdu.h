@@ -613,7 +613,8 @@ typedef struct {
     uint32_t seq;        /* Monotonic LRU access counter */
     uint8_t  is_est;     /* 1 if last pass was a rate-control estimate pass */
     uint8_t  baked_step; /* 1=full frame baked, 2..8=decimated phase-0 rows baked */
-    uint8_t  pad[2];
+    uint8_t  effect_mask; /* Core effects that modified pixels on this pass */
+    uint8_t  pad;
 } S5CduPrevState;
 
 typedef struct {
@@ -639,6 +640,7 @@ typedef struct {
     uint32_t    phys_h;        /* Full physical frame height (fr->h for full/rem, bake_h*est_k for est) */
     uint32_t    slice_count;   /* Number of valid entries in slices[] (0..S5_CDU_MAX_SLICES) */
     S5CduSlice  slices[S5_CDU_MAX_SLICES];
+    uint8_t     effect_mask;   /* Populated by Core after callbacks */
 } S5CduPlan;
 
 typedef uint32_t (*s5_cdu_fp_fn)(void *ctx, int do_inv);
@@ -666,6 +668,19 @@ static inline S5CduPrevState *s5_cdu_prev_alloc_slot(S5CduTracker *tr,
     return empty ? empty : oldest;
 }
 
+static inline void s5_cdu_fill_slice(const S5CduFrame *fr, uint32_t step,
+                                     S5CduSlice *slice) {
+    slice->y_va      = fr->y_va;
+    slice->c_va      = fr->c_va;
+    slice->h         = fr->bake_h;
+    slice->ys        = fr->raw.y_stride;
+    slice->cs        = fr->raw.c_stride;
+    slice->dith_mul  = step & 1u;
+    slice->dith_add  = 0u;
+    slice->phys_row0 = 0u;
+    slice->phys_step = step;
+}
+
 static inline void s5_cdu_plan_pass(S5CduTracker *tr,
                                     const S5CduFrame *fr,
                                     uint32_t cfg_gen,
@@ -679,6 +694,7 @@ static inline void s5_cdu_plan_pass(S5CduTracker *tr,
     plan->est_k        = fr->raw.est_k;
     plan->phys_h       = fr->raw.h;
     plan->slice_count  = 0u;
+    plan->effect_mask  = 0u;
 
     uint32_t skip_step    = 0u;
     uint32_t prev_baked_h = 0u;
@@ -788,26 +804,9 @@ static inline void s5_cdu_plan_pass(S5CduTracker *tr,
     /* Single-slice pass: either NV16 decimated estimate Pass 1, or full NV16/NV12 frame */
     plan->action      = fr->raw.decimated ? S5_CDU_ACT_BAKE_EST : S5_CDU_ACT_BAKE_FULL;
     plan->slice_count = 1u;
-    S5CduSlice *sl    = &plan->slices[0];
-    sl->y_va          = fr->y_va;
-    sl->c_va          = fr->c_va;
-    sl->h             = fr->bake_h;
-    sl->ys            = fr->raw.y_stride;
-    sl->cs            = fr->raw.c_stride;
-    if (fr->raw.decimated) {
-        uint32_t k    = fr->raw.est_k;
-        sl->dith_mul  = k & 1u;
-        sl->dith_add  = 0u;
-        sl->phys_row0 = 0u;
-        sl->phys_step = k;
-        plan->phys_h  = fr->bake_h * k;
-    } else {
-        sl->dith_mul  = 1u;
-        sl->dith_add  = 0u;
-        sl->phys_row0 = 0u;
-        sl->phys_step = 1u;
-        plan->phys_h  = fr->bake_h;
-    }
+    uint32_t step = fr->raw.decimated ? fr->raw.est_k : 1u;
+    s5_cdu_fill_slice(fr, step, &plan->slices[0]);
+    plan->phys_h = fr->bake_h * step;
 }
 
 static inline void s5_cdu_commit_pass(S5CduTracker *tr,
@@ -831,6 +830,7 @@ static inline void s5_cdu_commit_pass(S5CduTracker *tr,
     ps->seq        = ++tr->seq;
     ps->is_est     = fr->raw.is_est;
     ps->baked_step = (uint8_t)(fr->raw.decimated ? fr->raw.est_k : 1u);
+    ps->effect_mask = plan->effect_mask;
 }
 
 #endif /* S5_COMMON_PHOTO_CDU_H */
