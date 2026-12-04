@@ -1577,6 +1577,11 @@ typedef struct {
     uint8_t     last_step_a;
     uint8_t     last_action_a;
     uint32_t    last_slices_a;
+    uint8_t     last_action_b;
+    uint8_t     last_step_b;
+    uint8_t     last_slices_b;
+    char        last_effect;
+    S5PhotoSlice last_slice_b;
     const char *exif_a;
     const char *exif_b;
 } MockPhotoEffectCtx;
@@ -1584,6 +1589,7 @@ typedef struct {
 static void mock_photo_effect_a(void *ctx, S5PhotoPass *pass) {
     MockPhotoEffectCtx *mc = (MockPhotoEffectCtx *)ctx;
     mc->calls_a++;
+    mc->last_effect   = 'A';
     mc->last_dec_a    = pass->decimated;
     mc->last_step_a   = pass->skip_step;
     mc->last_action_a = pass->action;
@@ -1596,7 +1602,12 @@ static void mock_photo_effect_a(void *ctx, S5PhotoPass *pass) {
 static void mock_photo_effect_b(void *ctx, S5PhotoPass *pass) {
     MockPhotoEffectCtx *mc = (MockPhotoEffectCtx *)ctx;
     mc->calls_b++;
+    mc->last_effect = 'B';
     mc->last_dec_b = pass->decimated;
+    mc->last_action_b = pass->action;
+    mc->last_step_b = pass->skip_step;
+    mc->last_slices_b = pass->slice_count;
+    mc->last_slice_b = pass->slices[0];
     if (mc->exif_b && pass->set_exif)
         pass->set_exif(pass, mc->exif_b);
     pass->modified = 1u;
@@ -1851,9 +1862,13 @@ static void test_photo_pipeline_sdk(void) {
 
     build_mock_cdu_param(ph_buf, 0u, 0x18000000u, 0x19000000u, 6000u, 1540u, 6016u, 6016u, 1u, 1u, 0x100000u);
     s5_photo_test_cdu_dispatch('B', ph_buf);
-    assert(pctx.calls_a == 2u && pctx.calls_b == 1u);
+    assert(pctx.calls_a == 2u && pctx.calls_b == 1u && pctx.last_effect == 'B');
     assert(pctx.last_action_a == S5_PHOTO_ACT_BAKE_REMAINDER && pctx.last_step_a == 3u && pctx.last_slices_a == 2u);
-    assert(pctx.last_dec_b == 0u);
+    assert(pctx.last_dec_b == 0u && pctx.last_action_b == S5_PHOTO_ACT_BAKE_FULL);
+    assert(pctx.last_step_b == 0u && pctx.last_slices_b == 1u);
+    assert(pctx.last_slice_b.y_va == 0x18000000u && pctx.last_slice_b.c_va == 0x19000000u);
+    assert(pctx.last_slice_b.h == 1540u && pctx.last_slice_b.ys == 6016u && pctx.last_slice_b.cs == 6016u);
+    assert(pctx.last_slice_b.phys_row0 == 0u && pctx.last_slice_b.phys_step == 1u);
 
     s5_photo_test_cdu_dispatch('B', ph_buf);
     assert(pctx.calls_a == 2u && pctx.calls_b == 1u); /* Exact retry skipped! */
@@ -1907,6 +1922,22 @@ static void test_photo_pipeline_sdk(void) {
     assert(s5_photo_unregister(hb) == 0);
     assert(s5_photo_test_get_exif_sw(&exif_len) == 0 && exif_len == 0u);
 
+    s5_photo_shutdown();
+    s5_hook_remove_all();
+
+    /* A full-frame effect must run before a later decimation-capable effect on every row. */
+    s5_photo_init();
+    memset(&pctx, 0, sizeof(pctx));
+    hb = s5_photo_register(&spec_b);
+    ha = s5_photo_register(&spec_a);
+    assert(hb >= 0 && ha >= 0 && hb != ha);
+    build_mock_cdu_param(ph_buf, 0u, 0x18000000u, 0x19000000u, 6000u, 520u, 6016u * 3u, 6016u * 3u, 1u, 1u, 0xFFFFFFFFu);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(pctx.calls_a == 0u && pctx.calls_b == 0u);
+    build_mock_cdu_param(ph_buf, 0u, 0x18000000u, 0x19000000u, 6000u, 1540u, 6016u, 6016u, 1u, 1u, 0x100000u);
+    s5_photo_test_cdu_dispatch('B', ph_buf);
+    assert(pctx.calls_a == 1u && pctx.calls_b == 1u && pctx.last_effect == 'A');
+    assert(pctx.last_action_a == S5_PHOTO_ACT_BAKE_FULL && pctx.last_action_b == S5_PHOTO_ACT_BAKE_FULL);
     s5_photo_shutdown();
     s5_hook_remove_all();
 
