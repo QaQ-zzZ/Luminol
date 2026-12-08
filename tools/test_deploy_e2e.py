@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """End-to-end automated verification for Luminol new-camera deployment tools.
 
+Host regression: exercise the USB unlock command with firmware restoring the Gate 6
+USB-online bit between the immediate write read-back and final verification.
+
 Part A (Offline SD Deploy Suite — runs on every host, no QEMU required):
   1. `deploy_sd.py stage-first-flash --enable-sfx`:
      - Mandatory Safe-Updater v2 `--strict` pass on DevKit base firmware
@@ -35,14 +38,18 @@ unless `--require-pvc03v` is passed):
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 TOOLS_DIR = Path(__file__).resolve().parent
 DEVKIT_ROOT = TOOLS_DIR.parent
@@ -57,6 +64,7 @@ from qemu_common import (  # noqa: E402
     sha256_file,
 )
 import deploy_sd  # noqa: E402
+import s5_usb_deploy  # noqa: E402
 
 
 def _run_py(script: Path, *args: str, timeout: int = 120) -> subprocess.CompletedProcess:
@@ -67,6 +75,75 @@ def _run_py(script: Path, *args: str, timeout: int = 120) -> subprocess.Complete
         text=True,
         timeout=timeout,
     )
+
+
+def run_usb_unlock_readback_tests() -> None:
+    usb = s5_usb_deploy
+    ops = {key: (addr, mask) for key, addr, mask, _, _ in usb.UNLOCK_OPS}
+    gate6_addr, gate6_mask = ops["gate6_status_bits"]
+    gate1_addr, _ = ops["gate1_usb_service"]
+    usb_name = usb.UsbServiceTransport.transport_name
+    qemu_name = usb.QemuSvcTransport.transport_name
+    cases = (
+        ("USB-online bit returns", usb_name, 0x0100, False, False, None),
+        ("all fields match", usb_name, 0x0000, False, False, None),
+        ("unexpected Gate 6 bits", usb_name, 0x0300, False, False, SystemExit),
+        ("another field also mismatches", usb_name, 0x0100, True, False, SystemExit),
+        ("QEMU has no physical USB cable", qemu_name, 0x0100, False, False, SystemExit),
+        ("Gate 6 write fails immediate read-back", usb_name, 0x0100, False, True, RuntimeError),
+    )
+    with tempfile.TemporaryDirectory(prefix="luminol_usb_unlock_") as tmp:
+        for case, transport, post_bits, gate1_mismatch, reject_gate6_write, expected_error in cases:
+            memory = dict.fromkeys((addr for addr, _ in ops.values()), 0)
+            memory.update({
+                usb.ADDR_BODY_VER_0: usb.EXPECTED_BODY_VER,
+                usb.ADDR_BODY_VER_1: usb.EXPECTED_BODY_VER,
+                usb.ADDR_MENU_INSN: usb.ORIG_MENU_INSN,
+                gate6_addr: 0x0123,
+            })
+            body_reads = 0
+
+            def exchange(frame: bytes, allow_write: bool = False) -> bytes:
+                nonlocal body_reads
+                addr, value = struct.unpack_from("<IH", frame, 4)
+                reply = bytearray(16)
+                if allow_write:
+                    if not (reject_gate6_write and addr == gate6_addr):
+                        memory[addr] = value
+                    reply[3] = 0x01
+                else:
+                    if addr == usb.ADDR_BODY_VER_0:
+                        body_reads += 1
+                        if body_reads == 2:
+                            memory[gate6_addr] = (memory[gate6_addr] & ~gate6_mask) | post_bits
+                            if gate1_mismatch:
+                                memory[gate1_addr] = 1
+                    reply[3] = 0x36
+                    struct.pack_into("<H", reply, 4, memory.get(addr, 0))
+                return bytes(reply)
+
+            svc = usb.BaseServiceTransport()
+            svc.transport_name = transport
+            args = argparse.Namespace(backup_dir=tmp, confirm=usb.CONFIRM_TOKEN,
+                                      snapshot=None, overwrite_snapshot=True, json=True)
+            output = io.StringIO()
+            with (patch.object(svc, "exchange", side_effect=exchange),
+                  patch.object(usb, "open_transport", return_value=svc),
+                  patch.object(usb, "verify_backup_manifest", return_value=(True, [], None)),
+                  redirect_stdout(output)):
+                try:
+                    assert usb.cmd_unlock_flash(args) == 0
+                except (SystemExit, RuntimeError) as exc:
+                    assert type(exc) is expected_error, f"{case}: unexpected error: {exc}"
+                    assert ("0x9C read-back mismatch" if reject_gate6_write else
+                            "Post-unlock read-back verification failed") in str(exc), case
+                else:
+                    assert expected_error is None, f"{case}: expected rejection"
+                    result = json.loads(output.getvalue())
+                    assert result["ok"] is True and result["all_unlocked"] is (post_bits == 0), case
+                    assert result["gate6_usb_online"] is (post_bits == 0x0100), case
+                    assert memory[gate6_addr] == (0x0023 | post_bits), case
+            print(f"[PASS] USB unlock read-back: {case}")
 
 
 def run_offline_sd_tests(
@@ -437,6 +514,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--require-pvc03v", action="store_true", help="Fail instead of skipping if QEMU lacks pvc03v")
     args = ap.parse_args(argv)
 
+    run_usb_unlock_readback_tests()
     run_offline_sd_tests(
         fw_path=args.firmware.resolve(),
         mod_bin=args.mod_bin.resolve(),

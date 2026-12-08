@@ -800,7 +800,15 @@ def cmd_unlock_flash(args: argparse.Namespace) -> int:
             })
 
         post = probe_camera(svc)
-        if not post["all_unlocked"]:
+        mismatched = {key for key, field in post["fields"].items() if not field["unlocked"]}
+        # Stock firmware can restore the live USB/VBUS bit after the immediate
+        # write read-back. The existing cable removal step clears it (issue #92).
+        gate6_usb_online = (
+            mismatched == {"gate6_status_bits"}
+            and post["transport"] == UsbServiceTransport.transport_name
+            and post["fields"]["gate6_status_bits"]["masked"] == "0x0100"
+        )
+        if mismatched and not gate6_usb_online:
             raise SystemExit("ERROR: Post-unlock read-back verification failed! Some flags did not stick.")
 
     result = {
@@ -811,6 +819,7 @@ def cmd_unlock_flash(args: argparse.Namespace) -> int:
         "snapshot_saved": snapshot_saved,
         "applied": applied,
         "all_unlocked": post["all_unlocked"],
+        "gate6_usb_online": gate6_usb_online,
     }
     if args.json:
         print(json.dumps(result, indent=2))
@@ -821,6 +830,8 @@ def cmd_unlock_flash(args: argparse.Namespace) -> int:
         for row in applied:
             tag = "CHANGED" if row["changed"] else "already"
             print(f"  {row['key']:18s} @ {row['addr']} : {row['before']} -> {row['after']} [{tag}]")
+        if gate6_usb_online:
+            print("  NOTE: Gate 6 reports USB still connected. Unplug the cable as directed below.")
         print(f"\nOriginal RAM snapshot: {snap_path} ({'saved' if snapshot_saved else 'kept existing'})")
         print("\nNEXT STEPS ON CAMERA (READ CAREFULLY):")
         print("  1. UNPLUG the USB cable WITHOUT powering off the camera!")
